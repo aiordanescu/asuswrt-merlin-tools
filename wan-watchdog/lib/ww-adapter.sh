@@ -11,7 +11,7 @@ mutations_allowed() { [ "${WW_SHADOW:-1}" = 0 ] || { echo 'shadow mutation refus
 case "$phase" in
 init)
     mutations_allowed
-    [ "$LAN_NETWORKS" = auto ] || lan_networks >/dev/null || exit 70
+    validate_scope_settings || exit 70
     routing_init || exit 70
     previous_mode=$(read_number "$OWNERSHIP_DIR/mode" '')
     if [ -n "$previous_mode" ] && [ "$previous_mode" != "$FAILOVER_MODE" ]; then
@@ -98,7 +98,7 @@ apply)
         set -- $(cat "$STATE_DIR/health_wan0");good0=$2
         if [ -f "$STATE_DIR/active_wan0" ] && [ "$good1" = 1 ]; then pinned_dns_good=1
         elif [ -f "$STATE_DIR/active_wan1" ] && [ "$good0" = 1 ]; then pinned_dns_good=0;fi
-        case "$pinned_dns_good" in 0|1) apply_overlay "$pinned_dns_good" dns_only || exit 73;;
+        case "$pinned_dns_good" in 0|1) apply_overlay "$pinned_dns_good" pinned || exit 73;;
           *) if [ ! -f "$STATE_DIR/active_wan0" ] && [ ! -f "$STATE_DIR/active_wan1" ]; then remove_overlay || exit 73;fi;; esac
     fi
     # The legacy helper already isolates network/provider work in children;

@@ -64,6 +64,14 @@ ensure_unit_rules() {
         self.assertTrue((self.root/'active_wan0').exists())
         r=self.run_apply(p0=0,a0=0,FAILOVER_MODE='pinned',FAIL_PIN='1');self.assertNotEqual(r.returncode,0)
         self.assertTrue((self.root/'active_wan0').exists())
+    def test_pinned_failover_applies_pinned_overlay(self):
+        r=self.run_apply(FAILOVER_MODE='pinned');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual((self.root/'actions').read_text(),'pin 0 wan1\napply 1 pinned\n')
+    def test_init_rejects_invalid_vpn_server_networks(self):
+        for value in ('10.6.0.0/33','10.6.0.0/24 10.6.0.2'):
+            r=subprocess.run(['sh',str(ROOT/'lib/ww-adapter.sh'),'init'],env=dict(self.env,VPN_SERVER_NETWORKS=value),text=True,capture_output=True)
+            self.assertEqual(r.returncode,70,r.stderr)
+        self.assertFalse((self.root/'owner/mode').exists())
     def test_shadow_cannot_mutate(self):
         self.assertNotEqual(self.run_apply(WW_SHADOW='1').returncode,0)
         self.assertFalse((self.root/'actions').exists())

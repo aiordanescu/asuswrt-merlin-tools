@@ -21,7 +21,9 @@ ww_policy_load() {
     if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
     : "${FAILOVER_MODE:=whole_lan}" "${FAILOVER_PRIORITY:=88}" "${FAILOVER_TABLE:=20188}"
     : "${PROBE_TABLE0:=20186}" "${PROBE_TABLE1:=20187}" "${LAN_NETWORKS:=auto}" "${DNS_SERVERS:=auto}"
+    : "${VPN_SERVER_NETWORKS:=none}"
     export FAILOVER_MODE FAILOVER_PRIORITY FAILOVER_TABLE PROBE_TABLE0 PROBE_TABLE1 LAN_NETWORKS DNS_SERVERS
+    export VPN_SERVER_NETWORKS
     export PROBE_FALLBACKS DDNS_HELPER DDNS_POSTCONF DDNS_CACHE_DIR DDNS_CUSTOM_CONFIG_DIR
     export DDNS_RETRY_SECONDS DDNS_RECOVERY_SECONDS DDNS_LOOKUP_SECONDS
 }
@@ -78,12 +80,13 @@ ww_capture_policy() {
     if [ "$capture_kind" = monitor ] && [ -f "$CONFIG" ]; then cp -p "$CONFIG" "$capture_path"; return; fi
     {
         printf '%s\n' 'FAILOVER_MODE=whole_lan' 'FAILOVER_PRIORITY=88' 'FAILOVER_TABLE=20188' \
-          'PROBE_TABLE0=20186' 'PROBE_TABLE1=20187' 'LAN_NETWORKS=auto' 'DNS_SERVERS=auto'
+          'PROBE_TABLE0=20186' 'PROBE_TABLE1=20187' 'LAN_NETWORKS=auto' 'DNS_SERVERS=auto' \
+          'VPN_SERVER_NETWORKS=none'
         # BSD awk and BusyBox awk differ on NUL record separators. Decode
         # bytes explicitly, retaining record boundaries and literal newlines.
         [ -r "$PROC/$capture_pid/environ" ] || return 1
         hexdump -v -e '16/1 "%u " "\n"' "$PROC/$capture_pid/environ" | LC_ALL=C awk '
-          BEGIN {split("FAILOVER_MODE FAILOVER_PRIORITY FAILOVER_TABLE PROBE_TABLE0 PROBE_TABLE1 PROBE_FALLBACKS LAN_NETWORKS DNS_SERVERS DDNS_HELPER DDNS_POSTCONF DDNS_CACHE_DIR DDNS_CUSTOM_CONFIG_DIR DDNS_RETRY_SECONDS DDNS_RECOVERY_SECONDS DDNS_LOOKUP_SECONDS",keys," ");for(i in keys)allow[keys[i]]=1}
+          BEGIN {split("FAILOVER_MODE FAILOVER_PRIORITY FAILOVER_TABLE PROBE_TABLE0 PROBE_TABLE1 PROBE_FALLBACKS LAN_NETWORKS VPN_SERVER_NETWORKS DNS_SERVERS DDNS_HELPER DDNS_POSTCONF DDNS_CACHE_DIR DDNS_CUSTOM_CONFIG_DIR DDNS_RETRY_SECONDS DDNS_RECOVERY_SECONDS DDNS_LOOKUP_SECONDS",keys," ");for(i in keys)allow[keys[i]]=1}
           function record( pos,key,value) {
             pos=index(row,"=");if(!pos)return;key=substr(row,1,pos-1);if(!allow[key])return
             value=substr(row,pos+1);gsub(/\047/,"\047\\\047\047",value)
@@ -91,7 +94,7 @@ ww_capture_policy() {
           }
           {for(j=1;j<=NF;j++)if($j==0){record();row="";records++}else row=row sprintf("%c",$j)}
           END {if(length(row))record();if(!records)exit 1}' || return 1
-        printf '%s\n' 'export FAILOVER_MODE FAILOVER_PRIORITY FAILOVER_TABLE PROBE_TABLE0 PROBE_TABLE1 LAN_NETWORKS DNS_SERVERS'
+        printf '%s\n' 'export FAILOVER_MODE FAILOVER_PRIORITY FAILOVER_TABLE PROBE_TABLE0 PROBE_TABLE1 LAN_NETWORKS DNS_SERVERS VPN_SERVER_NETWORKS'
     } >"$capture_path"
     chmod 600 "$capture_path"
     if [ -r "$OWNER/mode" ]; then

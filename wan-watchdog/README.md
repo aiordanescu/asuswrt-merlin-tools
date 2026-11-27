@@ -110,6 +110,7 @@ Use one startup command, not both. Defaults:
 | `FAILOVER_TABLE` | `20188` | Private table with the healthy WAN's explicit gateway |
 | `PROBE_TABLE0`, `PROBE_TABLE1` | `20186`, `20187` | Independent WAN probe tables |
 | `LAN_NETWORKS` | `auto` | Active LAN bridges (`br*` and the configured LAN interface), or a space-separated IPv4 CIDR list |
+| `VPN_SERVER_NETWORKS` | `none` | VPN server clients that follow failover in either mode: `none`, `auto` (current WireGuard server client routes) or a space-separated IPv4 CIDR list. See [VPN server clients](#vpn-server-clients) |
 | `DNS_SERVERS` | `auto` | Active WAN/resolver/Stubby IPv4 addresses, or an explicit space-separated list |
 | `OWNERSHIP_DIR` | `/jffs/wan-watchdog` | Persistent write-ahead ownership records |
 
@@ -151,6 +152,34 @@ Router-originated traffic to configured resolver addresses gets separate
 match resolver **addresses**, not only ports 53/853; other router-originated
 traffic to those same addresses follows the override too. IPv6, unconfigured
 ad-hoc resolvers and encrypted DNS inside a browser are not managed here.
+
+#### VPN server clients
+
+By default, failover moves only LAN sources (whole-LAN mode) or GUI-pinned LAN
+clients (pinned mode). Clients of the router's own VPN server, such as a phone
+on the WireGuard server, are not LAN sources. If their traffic is pinned to the
+failed WAN, for example by a Dual WAN routing rule for `10.6.0.0/24`, they keep
+using it. Pinned mode skips CIDR routing rules, so it does not move them either.
+
+Set `VPN_SERVER_NETWORKS` to include them. During any active failover, in
+either mode, each listed source gets a priority-88 rule to the healthy WAN,
+alongside the resolver overrides. Recovery removes those rules with the rest
+of the overlay.
+
+| Value | Sources |
+| --- | --- |
+| `none` (default) | No VPN server clients follow failover |
+| `auto` | Current WireGuard server client routes in `main` (`<client> dev wgs*`, without a gateway), refreshed on each pass |
+| `10.6.0.0/24 …` | The listed IPv4 CIDRs, for example an OpenVPN server subnet |
+
+Destinations inside the LAN or VPN prefixes still fall through the failover
+table's `throw` routes. Replies to the clients still use the firmware's
+priority-90 rules, which priority-87 guards keep in front of the failover rules.
+An invalid list stops startup, as an invalid `LAN_NETWORKS` does. With the C
+monitor, add a line such as `VPN_SERVER_NETWORKS=auto` to
+`/jffs/wan-watchdog/service.conf`, then run `/jffs/scripts/wan-watchdog stop`
+and `/jffs/scripts/wan-watchdog start`. With the shell watchdog, set it in the
+`services-start` environment like `FAILOVER_MODE`.
 
 Health probes use their WAN's own leased table and source address. Resolver
 addresses are excluded from probe selection, which avoids DNS redirection and

@@ -90,7 +90,7 @@ of the installed C monitor. Review locally edited shell policies before handoff.
 
 At first handoff it captures only supported settings from the running owner's
 environment, including pinned/whole-LAN mode, routing priorities and tables,
-LAN/DNS scope and DDNS helper settings. They are saved privately in
+LAN, VPN server and DNS scope, and DDNS helper settings. They are saved privately in
 `/jffs/wan-watchdog/service.conf`. No credentials or complete process environment
 are copied. A `service.conf` left by an earlier rollback is replaced by the
 running shell's settings at `--install`; `--upgrade` keeps the installed file.

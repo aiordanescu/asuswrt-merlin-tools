@@ -32,6 +32,9 @@ PREFERRED_TARGET_B=$TARGET_B
 PROBE_FALLBACKS=${PROBE_FALLBACKS:-"8.8.4.4 9.9.9.11 1.1.1.2 208.67.222.222"}
 # auto covers active LAN bridges; otherwise specify space-separated IPv4 CIDRs.
 LAN_NETWORKS=${LAN_NETWORKS:-auto}
+# VPN server clients that follow failover in either mode: none, auto (current
+# WireGuard server client routes) or space-separated IPv4 CIDRs.
+VPN_SERVER_NETWORKS=${VPN_SERVER_NETWORKS:-none}
 # auto reads active resolver configuration; otherwise supply resolver IPv4s.
 DNS_SERVERS=${DNS_SERVERS:-auto}
 # Optional installed helper coordinates firmware DDNS only when the UI says Auto.
@@ -266,6 +269,33 @@ lan_networks() {
   [ -n "$lan_validated" ] || return 1
   printf '%s' "$lan_validated" | sort -u
 }
+vpn_server_networks() {
+  # No output is valid: none configured, or no server clients right now.
+  # An invalid entry fails without emitting a partial list.
+  case "$VPN_SERVER_NETWORKS" in
+    none) return 0 ;;
+    auto)
+      vpn_routes=$(ip -4 route show table main) || return 1
+      vpn_values=$(printf '%s\n' "$vpn_routes" | awk '
+        $1 ~ /^[0-9]/ {
+          via=0; dev=""; for(i=2;i<NF;i++) {if($i=="via") via=1; if($i=="dev") dev=$(i+1)}
+          if(!via && dev ~ /^wgs[0-9]+$/) print ($1 ~ /\// ? $1 : $1 "/32");
+        }') || return 1
+      ;;
+    *) vpn_values=$VPN_SERVER_NETWORKS ;;
+  esac
+  vpn_validated=
+  for vpn_cidr in $vpn_values; do
+    vpn_network=$(network_cidr "$vpn_cidr") || { log "invalid VPN_SERVER_NETWORKS entry: $vpn_cidr"; return 1; }
+    vpn_validated="$vpn_validated$vpn_network
+"
+  done
+  [ -z "$vpn_validated" ] || printf '%s' "$vpn_validated" | sort -u
+}
+validate_scope_settings() {
+  [ "$LAN_NETWORKS" = auto ] || lan_networks >/dev/null || return 1
+  case "$VPN_SERVER_NETWORKS" in none|auto) ;; *) vpn_server_networks >/dev/null || return 1 ;; esac
+}
 dns_servers() {
   if [ "$DNS_SERVERS" = auto ]; then
     {
@@ -314,14 +344,17 @@ local_throws() {
     }' | sort -u
 }
 apply_overlay() {
+  # Mode whole_lan moves LAN and VPN server sources; pinned moves VPN server
+  # sources only (GUI-pinned LAN clients move by their own rules).
   overlay_good=$1; overlay_mode=$2
   namespace_safe || return 1
   lan_networks > "$STATE_DIR/lan-networks" || return 1
   [ "$overlay_mode" != whole_lan ] || [ -s "$STATE_DIR/lan-networks" ] || return 1
+  vpn_server_networks > "$STATE_DIR/vpn-server-networks" || return 1
   dns_servers > "$STATE_DIR/dns-servers"
   vpn_guards > "$STATE_DIR/vpn-guards"
   local_throws | awk -v gw="$(nvram get wan${overlay_good}_gateway)" '$0!=gw && $0!=gw"/32"' > "$STATE_DIR/local-throws"
-  overlay_signature="$overlay_good:$overlay_mode:$(nvram get wan${overlay_good}_ipaddr):$(nvram get wan${overlay_good}_gateway):$(nvram get wan${overlay_good}_ifname):$(cat "$STATE_DIR/lan-networks" "$STATE_DIR/dns-servers" "$STATE_DIR/vpn-guards" "$STATE_DIR/local-throws")"
+  overlay_signature="$overlay_good:$overlay_mode:$(nvram get wan${overlay_good}_ipaddr):$(nvram get wan${overlay_good}_gateway):$(nvram get wan${overlay_good}_ifname):$(cat "$STATE_DIR/lan-networks" "$STATE_DIR/vpn-server-networks" "$STATE_DIR/dns-servers" "$STATE_DIR/vpn-guards" "$STATE_DIR/local-throws")"
   if [ "$(cat "$STATE_DIR/overlay-signature" 2>/dev/null)" != "$overlay_signature" ] || \
       ! ip -4 route show table "$FAILOVER_TABLE" | grep -q '^default '; then
     # Gateway replacement first. Keep the previous default if new setup fails.
@@ -342,13 +375,16 @@ apply_overlay() {
     echo "$guard_record" >> "$STATE_DIR/wanted-overlay"
     owned_rule_add $guard_record || return 1
   done < "$STATE_DIR/vpn-guards"
-  if [ "$overlay_mode" = whole_lan ]; then
-    while IFS= read -r overlay_cidr; do
-      overlay_record=$(rule_record "$FAILOVER_PRIORITY from $overlay_cidr lookup $FAILOVER_TABLE")
-      echo "$overlay_record" >> "$STATE_DIR/wanted-overlay"
-      owned_rule_add $overlay_record || return 1
-    done < "$STATE_DIR/lan-networks"
-  fi
+  {
+    [ "$overlay_mode" != whole_lan ] || cat "$STATE_DIR/lan-networks"
+    cat "$STATE_DIR/vpn-server-networks"
+  } | sort -u > "$STATE_DIR/overlay-sources"
+  while IFS= read -r overlay_cidr; do
+    [ -n "$overlay_cidr" ] || continue
+    overlay_record=$(rule_record "$FAILOVER_PRIORITY from $overlay_cidr lookup $FAILOVER_TABLE")
+    echo "$overlay_record" >> "$STATE_DIR/wanted-overlay"
+    owned_rule_add $overlay_record || return 1
+  done < "$STATE_DIR/overlay-sources"
   # Router-originated traffic to resolver addresses. Older kernels ignore port
   # selectors. Probe addresses are kept separate from resolver addresses.
   while IFS= read -r overlay_dns; do
@@ -617,7 +653,7 @@ watchdog_main() {
     [ "$configured_table" -ge 1000 ] || return 1
   done
   [ "$FAILOVER_TABLE" != "$PROBE_TABLE0" ] && [ "$FAILOVER_TABLE" != "$PROBE_TABLE1" ] && [ "$PROBE_TABLE0" != "$PROBE_TABLE1" ] || return 1
-  [ "$LAN_NETWORKS" = auto ] || lan_networks >/dev/null || return 1
+  validate_scope_settings || return 1
   if [ "${1:-}" = --cleanup ]; then cleanup_owned; return $?; fi
   routing_init || {
     [ ! -f "$OWNED_RULES" ] || remove_rule_set all
@@ -682,12 +718,13 @@ watchdog_main() {
     else
       handle_wan 0
       handle_wan 1
-      # Pinned mode retains the legacy client policy, with shared DNS failover.
+      # Pinned mode retains the legacy client policy, with shared DNS and
+      # VPN server client failover.
       pinned_dns_good=none
       if [ -f "$STATE_DIR/active_wan0" ] && [ "$(awk '{print $2}' "$STATE_DIR/health_wan1")" = 1 ]; then pinned_dns_good=1
       elif [ -f "$STATE_DIR/active_wan1" ] && [ "$(awk '{print $2}' "$STATE_DIR/health_wan0")" = 1 ]; then pinned_dns_good=0; fi
-      case "$pinned_dns_good" in 0|1) apply_overlay "$pinned_dns_good" dns_only || log "Pinned-mode DNS override failed" ;;
-        *) if [ ! -f "$STATE_DIR/active_wan0" ] && [ ! -f "$STATE_DIR/active_wan1" ]; then remove_overlay || log "DNS override cleanup failed"; fi ;;
+      case "$pinned_dns_good" in 0|1) apply_overlay "$pinned_dns_good" pinned || log "Pinned-mode DNS/VPN override failed" ;;
+        *) if [ ! -f "$STATE_DIR/active_wan0" ] && [ ! -f "$STATE_DIR/active_wan1" ]; then remove_overlay || log "DNS/VPN override cleanup failed"; fi ;;
       esac
     fi
     if [ "$DDNS_HELPER_LOADED" = 1 ]; then ddns_tick; fi

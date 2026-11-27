@@ -74,6 +74,88 @@ assert_eq "$(lan_networks)" '10.10.0.0/16
 192.168.1.0/24'
 ''')
 
+    def test_vpn_server_networks_none_auto_and_explicit(self):
+        self.run_case('''
+ip() {
+  cat <<'ROUTES'
+default via 203.0.113.1 dev eth0
+10.6.0.2 dev wgs1 scope link
+10.6.0.3 dev wgs1 scope link
+10.7.0.0/24 dev wgs2 scope link
+10.8.0.0/24 dev tun21 proto kernel scope link src 10.8.0.1
+10.20.0.0/16 via 10.9.0.1 dev wgs1
+192.0.2.0/24 dev br0 proto kernel scope link src 192.0.2.1
+ROUTES
+}
+assert_eq "$VPN_SERVER_NETWORKS" none
+assert_eq "$(vpn_server_networks)" ''
+VPN_SERVER_NETWORKS=auto
+assert_eq "$(vpn_server_networks)" '10.6.0.2/32
+10.6.0.3/32
+10.7.0.0/24'
+VPN_SERVER_NETWORKS='10.8.0.9/24 10.6.0.0/24 10.8.0.0/24'
+assert_eq "$(vpn_server_networks)" '10.6.0.0/24
+10.8.0.0/24'
+ip() { return 1; }
+VPN_SERVER_NETWORKS=auto
+if vpn_server_networks >"$STATE_DIR/networks";then exit 1;fi
+''')
+
+    def test_invalid_vpn_server_list_fails_without_partial_scope(self):
+        self.run_case('''
+for VPN_SERVER_NETWORKS in '10.6.0.0/33' '10.6.0.0/24 10.6.0.2' 'auto 10.6.0.0/24' '10.6.0.0/24/1'; do
+  if vpn_server_networks >"$STATE_DIR/networks"; then echo 'invalid VPN list accepted' >&2;exit 1;fi
+  assert_eq "$(cat "$STATE_DIR/networks")" ''
+  if validate_scope_settings; then echo 'invalid VPN list passed startup validation' >&2;exit 1;fi
+done
+for VPN_SERVER_NETWORKS in none auto '10.6.0.0/24'; do validate_scope_settings || exit 1; done
+''')
+
+    def test_overlay_moves_vpn_server_clients_in_both_modes(self):
+        self.run_case('''
+LAN_NETWORKS=192.0.2.0/24
+DNS_SERVERS=198.51.100.53
+VPN_SERVER_NETWORKS=auto
+echo "$FAILOVER_TABLE" > "$OWNED_TABLES"
+cat > "$STATE_DIR/kernel" <<'RULES'
+0: from all lookup local
+90: from all to 10.6.0.2 lookup main
+100: from 10.6.0.0/24 lookup wan0
+32766: from all lookup main
+RULES
+nvram() { case "$2" in wan1_enable) echo 1;; wan1_ifname) echo eth2;; wan1_ipaddr) echo 203.0.113.20;; wan1_gateway) echo 203.0.113.1;; esac; }
+ip() {
+  case "$*" in
+    "-4 rule show") cat "$STATE_DIR/kernel" ;;
+    "-4 route show table main") printf '%s\\n' 'default via 203.0.113.1 dev eth2' '10.6.0.2 dev wgs1 scope link' '10.6.0.3 dev wgs1 scope link' '10.20.0.0/16 via 10.9.0.1 dev wgc1' '192.0.2.0/24 dev br0 scope link' ;;
+    "-4 route show table $FAILOVER_TABLE") : ;;
+    "-4 rule add priority "*) shift 4; p=$1; shift; echo "$p: $*" >> "$STATE_DIR/kernel" ;;
+    "-4 rule del priority "*) shift 4; p=$1; shift; grep -vxF "$p: $*" "$STATE_DIR/kernel" > "$STATE_DIR/kernel.new"; mv "$STATE_DIR/kernel.new" "$STATE_DIR/kernel" ;;
+    "-4 route "*) echo "$*" >> "$STATE_DIR/routes" ;;
+    *) echo "unexpected ip $*" >&2; return 1 ;;
+  esac
+}
+sources() { awk '$1=="88" && $2=="from" && $3!="all" {print $3}' "$OWNED_RULES" | sort | tr '\\n' ' '; }
+apply_overlay 1 whole_lan
+assert_eq "$(sources)" '10.6.0.2 10.6.0.3 192.0.2.0/24 '
+grep -qxF '87 from all to 10.6.0.2 goto 90' "$OWNED_RULES" || exit 1
+grep -qxF '88 from all to 198.51.100.53 iif lo lookup 20188' "$OWNED_RULES" || exit 1
+apply_overlay 1 pinned
+assert_eq "$(sources)" '10.6.0.2 10.6.0.3 '
+grep -q '^88: from 192.0.2.0/24 ' "$STATE_DIR/kernel" && exit 1
+VPN_SERVER_NETWORKS=none
+apply_overlay 1 pinned
+assert_eq "$(sources)" ''
+grep -qxF '88 from all to 198.51.100.53 iif lo lookup 20188' "$OWNED_RULES" || exit 1
+VPN_SERVER_NETWORKS=10.6.0.0/24
+apply_overlay 1 whole_lan
+assert_eq "$(sources)" '10.6.0.0/24 192.0.2.0/24 '
+remove_overlay
+assert_eq "$(sources)" ''
+grep -q '^88:' "$STATE_DIR/kernel" && exit 1
+true
+''')
+
     def test_invalid_automatic_lan_scope_fails_closed(self):
         self.run_case('''
 LAN_NETWORKS=auto
